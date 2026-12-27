@@ -261,7 +261,11 @@ RoverQTH
 
 ### Supported GNSS Module
 
-* u-blox M8 compatible receiver
+* u-blox GNSS receiver supporting UBX-CFG-VALSET on UART1
+* UBX NAV-PVT and NAV-DOP message support
+* Automatic baud rate detection (9600, 38400 or 115200 baud)
+* Operating baud rate of 115200 baud
+* Navigation update rate of 5 Hz
 
 ### Supported Display
 
@@ -320,15 +324,15 @@ Using the same components is recommended to ensure identical behavior and compat
 
 ### GNSS
 
-SparkFun u-blox GNSS Arduino Library
+GPS-GNSS Library
 
 Version:
 
-* v2.2.29
+* v1.0.0
 
 Repository:
 
-* https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library
+* https://github.com/DeathManOne/GPS-GNSS
 
 ### Display
 
@@ -389,7 +393,7 @@ Example configuration:
 
 -D GPS_RX=2
 -D GPS_TX=3
--D GPS_BAUD=38400
+-D GPS_BAUD=115200
 
 -D SD_CS=4
 -D SD_MOSI=5

@@ -21,8 +21,7 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include <new>
-#include <SparkFun_u-blox_GNSS_Arduino_Library.h>
+#include <GPS-GNSS.h>
 
 #include "services/dtc.h"
 #include "services/gps.h"
@@ -35,138 +34,129 @@ namespace storage = services::storage;
 namespace uDtc    = utilities::dtc;
 
 namespace {
-    portMUX_TYPE _lock = portMUX_INITIALIZER_UNLOCKED;
-    enum class GPSInitResult : uint8_t {SUCCESS, ALLOCATION_FAILED, DEVICE_NOT_FOUND};
+    portMUX_TYPE _lock    = portMUX_INITIALIZER_UNLOCKED;
+    HardwareSerial *_uart = nullptr;
 
-    SFE_UBLOX_GNSS *_gps = nullptr;
-    int _dateYear        = 0;
-    int _dateMonth       = 0;
-    int _dateDay         = 0;
-    bool _hasSnapshot    = false;
-    bool _initialized    = false;
+    constexpr uint32_t NAVIGATION_INTERVAL_MS = 1000U / gps::NAVIGATION_RATE_HZ;
+    constexpr uint32_t SNAPSHOT_TIMEOUT_MS    = 3U    * NAVIGATION_INTERVAL_MS;
+    constexpr uint32_t PAIR_TIMEOUT_MS        = 3000U;
+
+    gnss::UbxDecoder _decoder;
+    gnss::UartInitializer _receiver(_decoder, NAVIGATION_INTERVAL_MS);
+    gnss::UbxDecoder::FrameTimer _frameTimer(1000U, 18000U);
+
+    uint32_t _snapshotTime = 0U;
+    uint32_t _lastPairTime = 0U;
+    bool _hasSnapshot      = false;
+    bool _initialized      = false;
     gps::Snapshot _snapshot {};
 
-    bool _readCache() {
+    bool _readCache(const gnss::Navigation &nav) {
         gps::Snapshot next {};
-        next.fixValid   = _gps->getGnssFixOk();
-        next.fixType    = static_cast<uint8_t>(_gps->getFixType());
-        next.satellites = static_cast<uint8_t>(_gps->getSIV());
-        next.hdop       = _gps->getHorizontalDOP() / 100.0;
-        next.pdop       = _gps->getPDOP() / 100.0;
+        next.fixValid      = nav.fixValid;
+        next.fixType       = nav.fixType;
+        next.satellites    = nav.satellitesUsed;
+        next.hdop          = nav.hdop();
+        next.pdop          = nav.pdop();
+        next.positionValid = nav.positionValid;
 
-        if (next.fixValid) {
-            next.altitude      = _gps->getAltitude()     / 1000.0;
-            next.heading       = _gps->getHeading()      / 100000.0;
-            next.speed         = (_gps->getGroundSpeed() / 1000.0) * 3.6;
-            next.latitude      = _gps->getLatitude()     / 10000000.0;
-            next.longitude     = _gps->getLongitude()    / 10000000.0;
-            next.positionValid = true;
+        if (next.positionValid) {
+            next.altitude  = nav.ellipsoidHeight();
+            next.heading   = nav.heading();
+            next.speed     = nav.groundSpeedKmh();
+            next.latitude  = nav.latitude();
+            next.longitude = nav.longitude();
         }
 
-        if (_gps->getDateValid()) {
-            _dateYear  = _gps->getYear();
-            _dateMonth = _gps->getMonth();
-            _dateDay   = _gps->getDay();
-        }
-
-        if (_gps->getTimeValid()) {
-            next.hour      = static_cast<uint8_t>(_gps->getHour());
-            next.minute    = static_cast<uint8_t>(_gps->getMinute());
-            next.second    = static_cast<uint8_t>(_gps->getSecond());
+        gnss::UtcDateTime utc {};
+        if (nav.resolvedUtc(utc)) {
+            next.hour      = utc.hour;
+            next.minute    = utc.minute;
+            next.second    = utc.second;
             next.timeValid = true;
-        }
 
-        if (_gps->getDateValid() && _gps->getTimeValid()) {
-            const uint32_t utcEpoch = uDtc::toEpochUTC(_dateYear, _dateMonth, _dateDay, next.hour, next.minute, next.second);
-            if (utcEpoch != 0U) { dtc::sync(utcEpoch); }
+            const uint32_t utcEpoch = uDtc::toEpochUTC(
+                utc.year, utc.month,  utc.day,
+                utc.hour, utc.minute, utc.second
+            );
+
+            if (utcEpoch != 0U)
+                { dtc::sync(utcEpoch); }
         }
 
         portENTER_CRITICAL(&_lock);
-        _snapshot    = next;
-        _hasSnapshot = true;
+        _snapshot     = next;
+        _snapshotTime = millis();
+        _hasSnapshot  = true;
         portEXIT_CRITICAL(&_lock);
+
         return next.fixValid;
     }
 
     void _resetCache() {
         portENTER_CRITICAL(&_lock);
-        _snapshot    = {};
-        _hasSnapshot = false;
+        _snapshot     = {};
+        _snapshotTime = 0U;
+        _hasSnapshot  = false;
         portEXIT_CRITICAL(&_lock);
-
-        _dateYear    = 0;
-        _dateMonth   = 0;
-        _dateDay     = 0;
     }
 
-    GPSInitResult _initializeGPS(HardwareSerial &uart, const uint8_t rx, const uint8_t tx, const uint32_t finalBaud, const uint32_t timeout) {
-        if (!_gps) {
-            _gps = new (std::nothrow) SFE_UBLOX_GNSS();
-            if (!_gps) { return GPSInitResult::ALLOCATION_FAILED; }
-        }
+    bool _initializeGPS(HardwareSerial &uart, const uint8_t rx, const uint8_t tx, const uint32_t finalBaud, const uint32_t timeout) {
+        using State = gnss::UartInitializer::State;
+        _uart       = &uart;
 
-        static constexpr uint32_t BAUD_COUNT    = 4U;
-        static const uint32_t bauds[BAUD_COUNT] = {9600U, 38400U, 57600U, 115200U};
+        _receiver.reset();
+        _decoder.reset();
 
-        for (const uint32_t baud : bauds) {
-            uart.begin(baud, SERIAL_8N1, rx, tx);
-            while (uart.available())
-                { uart.read(); }
-            delay(100);
+        uart.setRxBufferSize(1024);
+        uart.begin(finalBaud, SERIAL_8N1, rx, tx);
 
-            const uint32_t start = millis();
-            do {
-                if (_gps->begin(uart)) {
-                    _gps->setAutoPVT(true);
-                    _gps->setAutoDOPrate(1);
-                    _gps->setNavigationFrequency(gps::NAVIGATION_RATE_HZ);
-                    _gps->setSerialRate(finalBaud);
+        const uint32_t start = millis();
+        do {
+            switch (_receiver.poll(uart, millis())) {
+                case State::Ready:
+                    _lastPairTime = millis();
+                    return true;
+                case State::Detecting:
+                case State::SetBaud:
+                case State::SendingBaud:
+                case State::Verifying:
+                case State::SetNavigation:
+                case State::WaitingAck:    break;
+                default:                   return false;
+            }
+            delay(1);
+        } while ((millis() - start) < timeout * 1000U);
 
-                    delay(100);
-                    uart.updateBaudRate(finalBaud);
-                    delay(100);
-                    return GPSInitResult::SUCCESS;
-                }
-                delay(250);
-            } while ((millis() - start) < timeout * 1000U);
-        }
-        return GPSInitResult::DEVICE_NOT_FOUND;
+        return false;
     }
 }
 
 void gps::begin(HardwareSerial &uart, const uint8_t rx, const uint8_t tx, const uint32_t finalBaud, const uint32_t timeout) {
-    const GPSInitResult result = _initializeGPS(uart, rx, tx, finalBaud, timeout);
-    _initialized               = result == GPSInitResult::SUCCESS;
+    _initialized = _initializeGPS(uart, rx, tx, finalBaud, timeout);
 
     if (_initialized) {
         storage::appendLogRecord("GPS_READY");
         return;
     }
 
-    storage::appendErrorRecord(result == GPSInitResult::ALLOCATION_FAILED ? "GPS_ALLOCATION_FAILED" : "GPS_INIT_FAILED");
+    storage::appendErrorRecord("GPS_INIT_FAILED");
 }
 
 bool gps::restart(HardwareSerial &uart, const uint8_t rx, const uint8_t tx, const uint32_t finalBaud, const uint32_t timeout) {
     _initialized = false;
+
     uart.end();
     delay(500);
-
-    if (_gps) {
-        delete _gps;
-        _gps = nullptr;
-    }
-
     _resetCache();
 
-    const GPSInitResult result = _initializeGPS(uart, rx, tx, finalBaud, timeout);
-    _initialized               = result == GPSInitResult::SUCCESS;
-
+    _initialized = _initializeGPS(uart, rx, tx, finalBaud, timeout);
     if (_initialized) {
         storage::appendLogRecord("GPS_RESTARTED");
         return true;
     }
 
-    storage::appendErrorRecord(result == GPSInitResult::ALLOCATION_FAILED ? "GPS_RESTART_ALLOCATION_FAILED" : "GPS_RESTART_FAILED");
+    storage::appendErrorRecord("GPS_RESTART_FAILED");
     return false;
 }
 
@@ -175,24 +165,45 @@ bool gps::isInitialized() {
 }
 
 bool gps::update(uint32_t timeoutMs) {
-    if (!_gps) { return false; }
-
+    if (!_initialized || !_uart)
+        { return false; }
     const uint32_t start = millis();
+
     do {
-        _gps->checkUblox();
-        if (_readCache())
-            { return true; }
+        const uint32_t now = millis();
+        if (_receiver.maintain(*_uart, now) == gnss::UartInitializer::State::Ready) {
+            bool fixValid        = false;
+            const uint32_t pairs = _decoder.pollPairsBlock(*_uart, _frameTimer, now, [&fixValid](const gnss::Navigation &nav) { fixValid = _readCache(nav); }, 1024);
+
+            if (pairs > 0U) {
+                _lastPairTime = now;
+                if (fixValid)
+                    { return true; }
+            } else if ((now - _lastPairTime) >= PAIR_TIMEOUT_MS) {
+                _receiver.reset();
+                _resetCache();
+                _lastPairTime = now;
+            }
+        } else {
+            _lastPairTime = now;
+            _resetCache();
+        }
         delay(1);
     } while ((millis() - start) < timeoutMs);
+
     return false;
 }
 
 bool gps::getSnapshot(Snapshot& snapshot) {
     portENTER_CRITICAL(&_lock);
-    const bool available = _hasSnapshot;
-    snapshot             = _snapshot;
-    portEXIT_CRITICAL(&_lock);
 
+    if (_hasSnapshot && (millis() - _snapshotTime) >= SNAPSHOT_TIMEOUT_MS)
+        { _hasSnapshot = false; }
+
+    const bool available = _hasSnapshot;
+    snapshot             = available ? _snapshot : Snapshot{};
+
+    portEXIT_CRITICAL(&_lock);
     return available;
 }
 
@@ -207,8 +218,10 @@ uint8_t gps::getAcquisitionProgress() {
     if (snapshot.satellites >= 4U) { progress += 15U; }
     if (snapshot.satellites >= 8U) { progress += 10U; }
 
-    if (snapshot.fixType >= 2U)    { progress += 20U; }
-    if (snapshot.fixType >= 3U)    { progress += 20U; }
+    const bool fix3D = snapshot.positionValid && (snapshot.fixType == 3U || snapshot.fixType == 4U);
+
+    if (snapshot.positionValid)    { progress += 20U; }
+    if (fix3D)                     { progress += 20U; }
 
     const bool goodHDOP      = snapshot.hdop > 0.0 && snapshot.hdop < gps::HDOP_FAIR;
     const bool excellentHDOP = snapshot.hdop > 0.0 && snapshot.hdop < gps::HDOP_GOOD;
@@ -218,7 +231,7 @@ uint8_t gps::getAcquisitionProgress() {
     if (excellentHDOP) { progress += 10U; }
     if (goodPDOP)      { progress += 5U; }
 
-    if (snapshot.fixValid && snapshot.fixType >= 3U && snapshot.satellites >= gps::SAT_MIN_FIX && goodHDOP)
+    if (fix3D && snapshot.satellites >= gps::SAT_MIN_FIX && goodHDOP)
         { return 100U; }
-    return progress > 100U ? 100U : progress;
+    return progress >= 100U ? 99U : progress;
 }
