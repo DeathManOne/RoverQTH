@@ -41,6 +41,8 @@ namespace storage  = services::storage;
 namespace wifi     = services::wifi;
 
 namespace {
+    constexpr uint32_t GPS_INIT_TIMEOUT_S = 22U;
+
     bool _wifiOk = false;
     bool _sdOk   = false;
     bool _gpsOk  = false;
@@ -102,7 +104,7 @@ namespace {
     }
 
     void _initGPS(HardwareSerial &gpsUART) {
-        gps::begin(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, 10);
+        gps::begin(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, GPS_INIT_TIMEOUT_S);
         _gpsOk = gps::isInitialized();
         sDisplay::updateBootGPS(&_gpsOk);
 
@@ -113,7 +115,7 @@ namespace {
 
                 if (sDisplay::readTouch(x, y) && sDisplay::handleBootTouch(x, y)) {
                     sDisplay::updateBootGPS(nullptr);
-                    _gpsOk = gps::restart(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, 10);
+                    _gpsOk = gps::restart(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, GPS_INIT_TIMEOUT_S);
                     sDisplay::updateBootGPS(&_gpsOk);
                 }
 
@@ -153,7 +155,7 @@ namespace {
             storage::appendErrorRecord("GPS_ACQUISITION_STALLED");
             sDisplay::updateBootGPS(nullptr);
 
-            _gpsOk = gps::restart(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, 10);
+            _gpsOk = gps::restart(gpsUART, GPS_RX, GPS_TX, GPS_BAUD, GPS_INIT_TIMEOUT_S);
             if (!_gpsOk) {
                 sDisplay::updateBootGPS(&_gpsOk);
                 return false;

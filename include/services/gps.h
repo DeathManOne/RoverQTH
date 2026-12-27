@@ -43,7 +43,15 @@ namespace services::gps {
     /** @brief Minimum speed used before accepting course as heading. */
     constexpr double MIN_HEADING_SPEED_KMH = 2.0;
 
-    /** @brief Thread-safe copy of the latest GNSS navigation solution. */
+    /**
+     * @brief Thread-safe copy of a synchronized GNSS navigation solution.
+     * @details Combines NAV-PVT and NAV-DOP data from the same GPS epoch.
+     * Coordinates and heading are expressed in degrees, ellipsoid height
+     * in metres and ground speed in kilometres per hour.
+     * @note Check positionValid before using coordinates and timeValid
+     * before using UTC time. A valid 2D position does not guarantee
+     * a valid altitude.
+     */
     struct Snapshot {
         double latitude;
         double longitude;
@@ -68,49 +76,65 @@ namespace services::gps {
     };
 
     /**
-     * Initializes the GPS receiver.
+     * @brief Detects and configures the GNSS receiver over UART.
+     * @details Automatically detects the receiver baud rate and enables
+     * synchronized NAV-PVT and NAV-DOP output at NAVIGATION_RATE_HZ.
+     * @note Successful initialization confirms configuration acknowledgement.
+     * Satellite acquisition may still be pending.
      * @param uart      Hardware serial interface.
      * @param rx        UART RX pin.
      * @param tx        UART TX pin.
-     * @param finalBaud Target baud rate.
-     * @param timeout Initialization timeout in seconds.
+     * @param finalBaud Initial UART baud rate. GPS-GNSS configures the receiver at 115200 baud.
+     * @param timeout   Overall initialization timeout in seconds.
      */
     void begin(HardwareSerial &uart, uint8_t rx, uint8_t tx, uint32_t finalBaud, uint32_t timeout = 10);
 
     /**
-     * Restarts the GPS receiver.
+     * @brief Restarts UART communication and reconfigures the GNSS receiver.
+     * @details Clears the cached navigation solution and restarts automatic
+     * baud detection and receiver configuration.
      * @param uart      Hardware serial interface.
      * @param rx        UART RX pin.
      * @param tx        UART TX pin.
-     * @param finalBaud Target baud rate.
-     * @param timeout Restart timeout in seconds.
+     * @param finalBaud Initial UART baud rate. GPS-GNSS configures the receiver at 115200 baud.
+     * @param timeout   Initialization timeout in seconds, excluding the UART restart delay.
      * @return `true` when the GPS was successfully restarted, otherwise `false`.
      */
     bool restart(HardwareSerial &uart, uint8_t rx, uint8_t tx, uint32_t finalBaud, uint32_t timeout);
 
     /**
      * @brief Reports whether the GNSS receiver was initialized successfully.
-     * @return `true` when the receiver is initialized, otherwise `false`.
+     * @return `true` when the last initialization or restart succeeded.
+     * @note This state does not guarantee an active data stream or a valid fix.
      */
     bool isInitialized();
 
     /**
-     * @brief Reads and processes new GPS data.
-     * @param timeoutMs Maximum receiver polling time in milliseconds.
-     * @return `true` when a snapshot with a valid GNSS fix was processed, otherwise `false`.
+     * @brief Processes synchronized GNSS navigation data.
+     * @details Updates the snapshot cache independently of fix validity
+     * and maintains automatic receiver reconnection. Missing synchronized
+     * navigation pairs trigger receiver reconfiguration after three seconds.
+     * @param timeoutMs Maximum polling time in milliseconds.
+     * @return `true` when the latest processed pair in a polling iteration
+     * reports a valid GNSS fix, otherwise `false`.
      */
     bool update(uint32_t timeoutMs = 10);
 
     /**
-     * Retrieves the latest GPS data snapshot.
-     * @param snapshot Receives the current GPS data.
-     * @return `true` when receiver data has been cached, otherwise `false`.
+     * @brief Retrieves the latest synchronized GNSS navigation snapshot.
+     * @details Cached data expires after three navigation intervals.
+     * @param[out] snapshot Receives the cached solution or a zero-initialized
+     * snapshot when data is unavailable or expired.
+     * @return `true` when a fresh snapshot is available, otherwise `false`.
+     * @note A fresh snapshot may contain an invalid GNSS fix.
      */
     bool getSnapshot(Snapshot &snapshot);
 
     /**
-     * Returns the current GPS acquisition progress.
-     * @return Acquisition progress as a percentage.
+     * @brief Updates GNSS data and evaluates satellite acquisition progress.
+     * @return Acquisition progress from 0 to 100 percent.
+     * @note Completion requires a valid position with fix type 3 or 4,
+     * at least SAT_MIN_FIX satellites and a positive HDOP below HDOP_FAIR.
      */
     uint8_t getAcquisitionProgress();
 }

@@ -7,6 +7,34 @@ Versioning follows Semantic Versioning.
 
 ---
 
+## [1.12.0] - 2026-12-27
+
+### Added
+
+- Automatic GNSS receiver reconnection and recovery from missing synchronized navigation messages
+- GNSS snapshot expiration after three navigation intervals
+
+### Changed
+
+- Replaced SparkFun u-blox GNSS Arduino Library `2.2.29` with GPS-GNSS `1.0.0`
+- Increased the GNSS operating baud rate from 38400 to 115200 baud
+- Synchronized UBX NAV-PVT and NAV-DOP processing at 5 Hz
+- Updated GNSS initialization and restart timeouts
+- Improved UTC synchronization using fully resolved GNSS timestamps
+- Updated GNSS compatibility requirements and dependency documentation
+
+### Fixed
+
+- Prevented premature acquisition completion without a valid 3D position
+- Prevented expired GNSS snapshots from being returned to consumers
+
+### Internal
+
+- Removed dynamic allocation of the GNSS receiver instance
+- Centralized GNSS baud detection and receiver configuration in GPS-GNSS
+
+---
+
 ## [1.11.0] - 2026-11-07
 
 ### Added
